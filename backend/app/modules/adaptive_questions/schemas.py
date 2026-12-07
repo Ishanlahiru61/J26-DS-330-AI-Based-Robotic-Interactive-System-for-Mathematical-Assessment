@@ -32,6 +32,8 @@ class RobotTaskSpecification(C2ApiModel):
     voice_instruction_text: str
     placement_zones: list[str]
     hardware_profile_version: str
+    one_time_assessment_instruction: str | None = None
+    phase: str | None = None
 
 
 class StatefulRecommendationResponse(C2ApiModel):

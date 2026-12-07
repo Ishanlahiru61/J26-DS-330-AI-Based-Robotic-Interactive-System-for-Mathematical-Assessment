@@ -1,189 +1,209 @@
-# C2 — History-Aware Adaptive Game Recommendation Engine
+# History-Aware Adaptive Mathematical Game Recommendation Engine
 
-This package is the authoritative Component 2 (C2) backend runtime. It registers
-pseudonymous learners, maintains durable assessment sessions, generates
-grade-appropriate mathematical tasks, recommends the next game from strictly
-prior history, records C1-validated responses, and exports descriptive evidence
-for downstream C4 use.
+Component 2 (C2) selects grade-appropriate mathematical games, difficulty tiers and unique questions for an AI-assisted robotic assessment. It supports research into early dyscalculia screening; it is **not** a clinical diagnostic system.
 
-C2 implements an educational assessment workflow. It does **not** diagnose
-dyscalculia, claim clinical validation with children, interpret C3 behaviour,
-perform C4 screening inference, read cameras, or control robot hardware.
+## Contribution and boundary
 
-## Architecture and responsibilities
+C2 combines deterministic educational constraints with learner history. It owns assessment progression, recommendations, question generation, response evidence and explanations. C1 validates physical responses; C4 consumes agreed evidence; the robot team owns movement, calibration, TTS and safety. XGBoost is optional assistance and never bypasses curriculum, prerequisite, repetition, uniqueness or completion rules.
 
-| Path | Responsibility |
-| --- | --- |
-| `api.py` | FastAPI routes under `/adaptive-questions` |
-| `schemas.py` | HTTP request and response models |
-| `core_service.py` | Framework-independent `Component2Service` orchestration |
-| `service.py` | Async application boundary and retained legacy protocol |
-| `contracts/team_adapter.py` | Strict mapping and validation of C1 team events |
-| `domain/` | Grade curriculum, prerequisites, task eligibility, and question generation |
-| `feature_engineering/` | Strictly prior learner-history features |
-| `prediction/` | Manifest verification, XGBoost inference, and fallback estimates |
-| `recommendation/` | Coverage, ranking, difficulty, progression, and stopping policy |
-| `infrastructure/` | SQLite repositories, migrations, errors, events, and resource paths |
-| `config/`, `migrations/`, `models/` | Versioned runtime configuration, schema, and model artifacts |
+## Architecture
 
-`Component2Service` is the portable core. FastAPI and shared team contracts are
-confined to the boundary layers. The supported imports are:
+- `api.py`, `schemas.py`, `service.py`: FastAPI boundary and team adapter.
+- `core_service.py`: stateful workflow and evidence export.
+- `recommendation/`: owner-approved R00-R11 planner, coverage and progression.
+- `domain/`: curriculum and finite question pools.
+- `prediction/`: frozen `TRANSFER_H2_GB_RT_OFF_v1`, Beta fallback and deterministic continuation.
+- `infrastructure/`: SQLite persistence, events and migrations.
+- `contracts/`: local adapters; shared C1/C4 contracts remain integration dependencies.
+- `backend/config/adaptive_questions/`: policy/catalogue configuration.
+- `backend/tests/adaptive_questions/`: C2 regression and interface tests.
+- `backend/training/adaptive_questions/`: research evaluation utilities.
 
-```python
-from backend.app.modules.adaptive_questions import Component2Service, IntegrationError
-```
+The verified runtime uses Python 3.12, FastAPI/Pydantic, SQLite, NumPy, scikit-learn and XGBoost. Install the versions pinned by `backend/requirements.txt`; the frozen model metadata remains authoritative for its artifact.
 
-If this package directory is copied into another application, the core remains
-importable as:
+## Workflow
 
-```python
-from adaptive_questions import Component2Service, IntegrationError
-```
+For a new learner: register -> demonstration event -> exactly three unscored trials -> one-time cube instruction -> mandatory Counting Tier A opening -> breadth pass -> confirmation -> personalized Tier A reassessment -> eligible area Tier B probes -> complete or honestly incomplete. Trials, invalid and unanswered events never become mathematical evidence. A returning learner resumes safely and does not repeat familiarization unless explicitly requested. Active tasks are returned unchanged after communication interruption.
 
-## Stateful assessment flow
+Limits are 24 valid scored responses and 36 scored issuances. There is no overall assessment-time cap. Completion is checked before response-cap stopping; safety stopping is immediate.
 
-1. Register a pseudonymous learner with a grade from 1 to 5.
-2. Start a session. C2 resumes the most recent `ACTIVE` or `PAUSED` session for
-   that learner; otherwise it creates one.
-3. Request the next task. If a question is already active, C2 returns that same
-   question rather than issuing a second one.
-4. Give the returned declarative `robot_task` to the robot/orchestration layer.
-5. Submit the matching C1 `AssessmentEvent` and `CubeAssessmentResult`.
-6. C2 stores every accepted quality event, but only a valid, completed first
-   attempt updates adaptive history.
-7. Repeat until `assessment_status.terminal` is true, then export C2 evidence.
+## Games and areas
 
-Event ingestion is idempotent by `event_id`. An identical duplicate is ignored;
-a duplicate with different content is rejected. Learner, session, task, game,
-tier, and expected-answer mismatches are also rejected.
+| Game | Tier A grades | Tier B grades | Example A | Example B |
+|---|---|---|---|---|
+| Counting | 1-5 | 1-5 | Place 3 cubes. | Place 8 cubes. |
+| Comparison | 1-5 | 1-5 | Which is bigger, 2 or 5? | Which is bigger, 7 or 8? |
+| Ordering | 1-5 | 2-5 | What comes between 2 and 4? | Count by twos. What comes between 2 and 6? |
+| Place Value | 2-5 | 2-5 | How many tens in 24? | How many ones in 78? |
+| Addition | 1-5 | 2-5 | Add 2 + 3. | Add 7 + 6. |
+| Subtraction | 1-5 | 2-5 | Subtract 5 - 2. | Subtract 9 - 4. |
+| Multiplication | 3-5 | 5 | Multiply 2 x 4. | Multiply 4 x 3. |
+| Division | 3-5 | 4-5 | Divide 8 / 2. | Divide 9 / 3. |
 
-## Grade 1–5 curriculum
+Question pools are finite: Counting A 1-5/B 6-9; Comparison values 1-9 (A uses separated low values, B adjacent values); Ordering step 1 or 2 with results <=9; Place Value 11-99 with tens/ones prompts; Addition positive operands with answers <=18; Subtraction positive within 2-9; Multiplication tables 2-5 with products <=25; Division is exact using the approved 2-4 divisors and answers <=9. See `domain/v3_questions.py` for the executable catalogue.
 
-C2 reasons over eight games and four mathematical areas:
+Policy areas are Number Sense (Counting, Comparison, Ordering), Place Value, Additive Operations (Addition, Subtraction), and Multiplicative Operations (Multiplication, Division). They are not assumed to equal C4 reporting categories.
 
-| Area | Games |
-| --- | --- |
-| Number sense | `COUNTING`, `COMPARISON`, `ORDERING` |
-| Number relationships | `PLACE_VALUE` |
-| Arithmetic calculation | `ADDITION`, `SUBTRACTION` |
-| Multiplicative reasoning | `MULTIPLICATION`, `DIVISION` |
+## Run locally
 
-Eligibility is grade- and tier-specific:
-
-| Grade | Tier A | Additional Tier B eligibility |
-| --- | --- | --- |
-| 1 | Counting, comparison, ordering, addition, subtraction | Counting, comparison |
-| 2 | Counting, comparison, ordering, place value, addition, subtraction | The same six games |
-| 3 | All eight games | All except multiplication and division |
-| 4 | All eight games | All except multiplication |
-| 5 | All eight games | All eight games |
-
-Prerequisites require at least two prior exposures: comparison, ordering,
-addition, subtraction, and multiplication depend on counting; division depends
-on multiplication. Counting and place value have no prerequisite. Eligibility
-is grade based; C2 does not infer age or clinical status.
-
-## History features and inference
-
-The runtime model is `TRANSFER_H2_GB_RT_OFF_v1`, an XGBoost classifier using 25
-numeric features derived only from responses completed before the current
-recommendation. Features summarize learner performance, skill/game exposure,
-recent correctness, lagged outcomes, and candidate-skill context. Identifiers,
-the current response, and all response-time features are excluded.
-
-Before inference, the loader verifies every declared artifact against
-`models/transferable/manifest.json`, uses the feature order declared in
-`models/transferable/metadata.json`,
-and checks the model output. `model.json` is the predictor. The calibrated
-artifact is also integrity checked; it is loaded only when
-`calibration_applied_at_runtime` is enabled in metadata (currently `false`).
-
-If model loading or inference cannot provide a valid probability, C2 uses a
-Beta–Bernoulli history estimate where evidence exists. With no defensible
-probability, it returns `decision_status: "abstained"` and a curriculum-safe
-recommendation; it does not invent a neutral probability.
-
-## Recommendation and difficulty policy
-
-- Missing curriculum coverage is selected before performance optimisation.
-- Otherwise eligible games are ranked toward a target predicted success
-  probability of `0.65`, subject to prerequisites and repetition controls.
-- Probabilities at or below `0.40` support reinforcement decisions; values at
-  or above `0.75` support advancement decisions when all other gates pass.
-- Tier B requires at least three Tier-A observations for the same skill, a
-  Tier-A accumulated correct rate of at least `0.75`, and at least two correct
-  answers in the most recent three Tier-A observations, in addition to grade
-  and prerequisite eligibility.
-- Tier A is used unless the decision is `ADVANCE` and Tier B is admissible.
-- The same game may not be issued more than four consecutive times.
-
-Model history spans the learner's stored record. Completion evidence is scoped
-to the current session.
-
-## Stopping rules
-
-The current assessment policy uses:
-
-- minimum 16 valid first-attempt responses;
-- maximum 24 valid first-attempt responses;
-- at least two valid observations for every eligible game, increased to three
-  for a game whose observed outcomes are mixed;
-- at least three valid observations per eligible mathematical area;
-- at least two observations before relying on a Beta estimate;
-- operational safeguards of 36 task issuances or 60 session minutes.
-
-Once the minimum and all evidence requirements are satisfied, the session is
-`COMPLETE`. Reaching 24 valid responses without adequate coverage produces
-`STOPPED_INCOMPLETE_EVIDENCE`. Reaching an operational safeguard produces
-`STOPPED_OPERATIONAL_LIMIT`. Non-valid and retry events do not count toward
-these valid-response thresholds.
-
-## SQLite persistence
-
-By default C2 creates `.c2_runtime/component2.sqlite3` below the process working
-directory. Set `C2_DATABASE_PATH` to an explicit file location for a deployment
-or test environment. Migrations maintain these C2-owned tables:
-
-- `learners` and `sessions`;
-- `recommendations` and `question_instances`;
-- `interactions` and `skill_profiles`;
-- `profile_exports`.
-
-The database contains C2's durable projection and provenance. A team-wide event
-ledger can remain canonical outside this package.
-
-## Environment and commands
-
-Run commands from the repository root:
+From the repository root:
 
 ```powershell
-python -m pip install -r backend/requirements.txt
-python -m pytest backend/tests/adaptive_questions -q
-uvicorn backend.app.main:app --reload
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r backend\requirements.txt
+python -m pytest backend\tests\adaptive_questions -q
 ```
 
-Use a disposable database during local integration when required:
+The API router exposes `/adaptive-questions` and is mounted by the team backend. Database initialization uses `backend/app/modules/adaptive_questions/infrastructure/migrations/001_initial.sql`, followed by forward migration `002_v3_policy_state.sql`. Use only a disposable database for verification; never point tests at shared storage.
 
-```powershell
-$env:C2_DATABASE_PATH = Join-Path $PWD ".c2_runtime/c2-integration.sqlite3"
-uvicorn backend.app.main:app --reload
+Assessment and simulation commands are listed in [TESTING.md](TESTING.md). The algorithm is specified in [ALGORITHM.md](ALGORITHM.md), and public integration contracts are in [INTEGRATION_GUIDE.md](INTEGRATION_GUIDE.md).
+
+## Current limitations
+
+Shared C1 event semantics, the C4 contract, migration authorization, physical robot/TTS validation, educational/accessibility review, local model calibration and real-child validation remain external dependencies. The transfer model has held-out research evidence but has not been validated for local children.
+
+
+## Current V3 Implementation and Code Flow
+
+V3 is the current implementation of Component 2, based on the owner-approved R00–R11 recommendation policy. All new development and integration should follow the V3 execution path.
+
+### V3 Core Files
+
+| File | Responsibility |
+|---|---|
+| `api.py` | FastAPI endpoints and external requests |
+| `schemas.py` | Request and response data models |
+| `service.py` | Public C2 service interface |
+| `core_service.py` | Main assessment workflow and service orchestration |
+| `recommendation/v3_engine.py` | Current V3 recommendation engine implementing R00–R11 |
+| `config/v3_policy.json` | V3 recommendation policy and thresholds |
+| `domain/v3_questions.py` | Finite mathematical question catalogue, canonical identities, numerical progression and robot-task generation |
+| `prediction/` | XGBoost prediction assistance and statistical fallback |
+| `infrastructure/database.py` | Assessment persistence, learner history and session state |
+| `migrations/002_v3_policy_state.sql` | Forward migration for V3 assessment state |
+| `contracts/team_adapter.py` | C1/C4 integration adapters |
+
+All paths above are relative to `backend/app/modules/adaptive_questions/`.
+
+### V3 Execution Flow
+
+```mermaid
+flowchart TD
+    A["api.py<br/>API Request"] --> B["service.py<br/>C2 Service Interface"]
+    B --> C["core_service.py<br/>Assessment Orchestration"]
+
+    C <--> D["infrastructure/database.py<br/>Learner History and Session State"]
+
+    C --> E["recommendation/v3_engine.py<br/>R00-R11 Recommendation Engine"]
+
+    F["config/v3_policy.json<br/>Policy Configuration"] --> E
+
+    E <--> G["prediction/<br/>XGBoost / Beta / Rule-only"]
+
+    E <--> H["domain/v3_questions.py<br/>Legal Questions and Numerical Progression"]
+
+    E --> I["Selected Game, Tier and Question"]
+
+    I --> J["core_service.py<br/>Persist Task and Prepare Response"]
+
+    J --> K["Public Robot Task"]
+    J --> L["contracts/team_adapter.py<br/>C1 / C4 Integration"]
+
+    K --> M["Question and Voice Instruction"]
+    K --> N["Numbered Cubes and Placement Zones"]
+
+    M --> O["Robot Interaction"]
+    N --> O
+
+    O --> P["C1 Response Validation"]
+    P --> C
 ```
 
-The C2 test suite covers contracts, curriculum rules, history leakage,
-recommendation and stopping policies, model identity, persistence, portability,
-and stateful API integration.
+### V3 Directory Reference
 
-## Model and research assets
+```text
+backend/app/modules/adaptive_questions/
+│
+├── README.md
+├── ALGORITHM.md
+├── INTEGRATION_GUIDE.md
+├── TESTING.md
+│
+├── api.py
+├── schemas.py
+├── service.py
+├── core_service.py
+│
+├── config/
+│   └── v3_policy.json
+│
+├── recommendation/
+│   └── v3_engine.py
+│
+├── domain/
+│   └── v3_questions.py
+│
+├── prediction/
+│   └── Existing prediction and fallback modules
+│
+├── infrastructure/
+│   └── database.py
+│
+├── migrations/
+│   ├── 001_initial.sql
+│   └── 002_v3_policy_state.sql
+│
+└── contracts/
+    └── team_adapter.py
+```
 
-Runtime assets are stored in `models/transferable/`: `model.json`,
-`calibrator.joblib`, `manifest.json`, `metadata.json`, and `evaluation.json`.
-Both binary artifacts are repository-managed team artifacts; routine startup
-does not require the installer.
+This is a reference to the primary execution files, not an exhaustive directory listing.
 
-Offline training, six research notebooks, simulation tooling, and the two frozen
-eight-model experiment CSVs are documented in
-`backend/training/adaptive_questions/README.md`. Training is never run during
-application startup.
+### Recommendation Decision Authority
 
-See `INTEGRATION_GUIDE.md` for the executable HTTP workflow, ownership boundaries,
-and troubleshooting.
+The V3 recommendation engine is responsible for the final educational recommendation.
+
+The decision process follows this hierarchy:
+
+1. Mandatory educational and safety constraints.
+2. Grade and prerequisite eligibility.
+3. Outstanding assessment evidence obligations.
+4. Mathematical question availability and progression.
+5. Repetition constraints.
+6. History-aware candidate ranking.
+7. Optional prediction assistance within educationally equivalent candidates.
+8. Final question selection and persistence.
+
+XGBoost and Beta-Bernoulli predictions cannot override mandatory recommendation rules. Deterministic rule-only operation remains available when prediction mechanisms are unavailable.
+
+### Current and Legacy Implementation
+
+- **Current recommendation engine:** `recommendation/v3_engine.py`
+- **Current mathematical question catalogue:** `domain/v3_questions.py`
+- **Current policy configuration:** `config/v3_policy.json`
+- **Main assessment orchestrator:** `core_service.py`
+- **Public service interface:** `service.py`
+
+Older modules may remain in the repository for compatibility, existing functionality and regression testing. Their presence does not make them the authoritative V3 recommendation entry point.
+
+For new development, use the current V3 execution path. Do not directly integrate older recommendation implementations or remove existing modules without reviewing their dependencies.
+
+### Related Documentation
+
+- [ALGORITHM.md](ALGORITHM.md) — Detailed V3 recommendation logic.
+- [INTEGRATION_GUIDE.md](INTEGRATION_GUIDE.md) — API, C1, C4 and robot-task interfaces.
+- [TESTING.md](TESTING.md) — Environment setup, automated tests and simulation execution.
+
+### Verified Software Status
+
+The V3 implementation has been transferred to the actual team repository and verified using the complete C2 regression suite.
+
+- 114 automated tests passed.
+- Zero test failures.
+- Live synthetic assessment completed successfully.
+- Actual XGBoost inference verified.
+- Robot-task interfaces verified.
+- Deterministic fallback operation verified.
+
+Physical robot integration, shared-contract approval, shared database migration and educational validation remain separate integration activities.

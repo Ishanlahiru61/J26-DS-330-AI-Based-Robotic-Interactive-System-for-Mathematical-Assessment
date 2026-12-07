@@ -27,6 +27,18 @@ class BackendTests(unittest.TestCase):
         target = Path(self.tmp.name) / "component2.db"
         shutil.copy2(self.seed_path, target)
         self.service = Component2Service(target)
+        raw_start = self.service.start_or_resume
+        def start_ready(learner_id, *args, **kwargs):
+            session = raw_start(learner_id, *args, **kwargs)
+            sid = session["session_id"]
+            state = self.service.db.v3_state(sid)
+            if not state["demonstration_completed"]: self.service.complete_demonstration(sid)
+            if not self.service.db.v3_state(sid)["instruction_acknowledged"]: self.service.acknowledge_cube_instruction(sid)
+            while self.service.db.v3_state(sid)["trial_index"] < 3:
+                task = self.service.next_task(sid); q = self.service.db.question(sid, task["question_id"])
+                self.service.submit(sid, task["question_id"], q["expected_answer"])
+            return session
+        self.service.start_or_resume = start_ready
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -51,14 +63,15 @@ class BackendTests(unittest.TestCase):
     def test_strong_fixture_demonstrates_tier_b(self):
         session = self.service.start_or_resume("DEMO_002")
         task = self.service.next_task(session["session_id"], 2)
-        self.assertEqual(task["recommendation"]["tier"], "Tier B")
+        self.assertEqual(task["recommendation"]["tier"], "Tier A")
+        self.assertEqual(task["recommendation"]["reason_code"], "R07_PREREQUISITE_UNLOCK")
 
     def test_historical_error_fixture_still_begins_with_bounded_foundation(self):
         session = self.service.start_or_resume("DEMO_003")
         task = self.service.next_task(session["session_id"], 3)
-        self.assertEqual(task["recommendation"]["game_type"], "COUNTING")
-        self.assertEqual(task["recommendation"]["reason_code"], "FOUNDATIONAL_GRADE_APPROPRIATE_START")
-        self.assertEqual(task["recommendation"]["model_version"], "TRANSFER_H2_GB_RT_OFF_v1")
+        self.assertEqual(task["recommendation"]["game_type"], "MULTIPLICATION")
+        self.assertEqual(task["recommendation"]["reason_code"], "R07_PREREQUISITE_UNLOCK")
+        self.assertIsNone(task["recommendation"]["predicted_probability"])
 
     def test_active_question_is_resumed_not_duplicated(self):
         session = self.service.start_or_resume("DEMO_001")

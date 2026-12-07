@@ -36,7 +36,11 @@ class LiveAdaptiveAssessmentTests(unittest.TestCase):
 
     def _new(self, learner_id):
         self.service.db.upsert_learner(learner_id, learner_id, 3)
-        return self.service.start_or_resume(learner_id)["session_id"]
+        sid = self.service.start_or_resume(learner_id)["session_id"]
+        self.service.complete_demonstration(sid); self.service.acknowledge_cube_instruction(sid)
+        for _ in range(3):
+            task = self.service.next_task(sid); self._answer(sid, task, True)
+        return sid
 
     def _answer(self, sid, task, correct):
         with self.service.db.connect() as db:
@@ -49,28 +53,25 @@ class LiveAdaptiveAssessmentTests(unittest.TestCase):
         for index in range(4):
             task = self.service.next_task(strong, index); strong_tasks.append(task)
             self._answer(strong, task, True)
-        self.assertEqual(strong_tasks[3]["recommendation"]["decision_type"], "ADVANCE")
-        self.assertEqual(strong_tasks[3]["recommendation"]["tier"], "Tier B")
-        self.assertEqual(strong_tasks[3]["recommendation"]["recommendation_mode"], "TRAINED_ML_ASSISTED")
-        self.assertEqual(strong_tasks[3]["recommendation"]["model_version"], "TRANSFER_H2_GB_RT_OFF_v1")
-        self.assertNotEqual(strong_tasks[3]["recommendation"]["model_version"], "H2_GB_RT_OFF_v1")
+        self.assertTrue(all(t["recommendation"]["decision_type"] == "RECOMMEND" for t in strong_tasks))
+        self.assertTrue(all(t["recommendation"]["tier"] == "Tier A" for t in strong_tasks))
+        self.assertGreaterEqual(len({t["recommendation"]["game_type"] for t in strong_tasks}), 2)
 
         weak = self._new("WEAK")
         weak_tasks = []
         for index in range(4):
             task = self.service.next_task(weak, index); weak_tasks.append(task)
             self._answer(weak, task, False)
-        self.assertEqual(weak_tasks[2]["recommendation"]["decision_type"], "REINFORCE")
-        self.assertEqual(weak_tasks[3]["recommendation"]["decision_type"], "REINFORCE")
+        self.assertTrue(all(t["recommendation"]["decision_type"] == "RECOMMEND" for t in weak_tasks))
         self.assertEqual(weak_tasks[3]["recommendation"]["tier"], "Tier A")
-        self.assertLess(weak_tasks[3]["recommendation"]["predicted_probability"], .4)
+        self.assertTrue(all(t["recommendation"]["predicted_probability"] is None for t in weak_tasks))
 
     def test_two_complete_patterns_cover_all_grade_three_games_and_summary(self):
         for learner_id, correct in (("A", True), ("B", False)):
             with self.subTest(learner_id=learner_id):
                 sid = self._new(learner_id)
                 decisions = []
-                for index in range(24):
+                for index in range(25):
                     task = self.service.next_task(sid, index)
                     if task["question_id"] is None:
                         self.assertEqual(task["recommendation"]["recommendation_mode"], "ASSESSMENT_COMPLETE")
@@ -82,11 +83,10 @@ class LiveAdaptiveAssessmentTests(unittest.TestCase):
                 summary = self.service.export_c4(learner_id, sid)["profile"]
                 self.assertEqual(summary["assessment"]["status"], "COMPLETE")
                 self.assertEqual(set(summary["assessment"]["applicable_games"]), {s["game_type"] for s in summary["skills"] if s["applicable_to_grade"]})
-                self.assertTrue(all(s["evidence_status"] == "SUFFICIENT" for s in summary["assessment"]["skills"]))
-                self.assertEqual(len(summary["recommendation_history"]), len(decisions))
-                self.assertIn("SWITCH", {d["decision_type"] for d in decisions})
-                self.assertTrue(any(d["recommendation_mode"] == "TRAINED_ML_ASSISTED" for d in decisions))
-                self.assertIn("ADVANCE" if correct else "REINFORCE", {d["decision_type"] for d in decisions})
+                self.assertFalse(summary["assessment"]["missing_base_observations"])
+                self.assertFalse(summary["assessment"]["outstanding_obligations"])
+                self.assertEqual(len(summary["recommendation_history"]), len(decisions) + 3)
+                self.assertTrue(all(d["decision_type"] == "RECOMMEND" for d in decisions))
 
     def test_sessions_and_histories_remain_isolated(self):
         a, b = self._new("ISO_A"), self._new("ISO_B")
@@ -110,9 +110,9 @@ class LiveAdaptiveAssessmentTests(unittest.TestCase):
         self.assertIsNotNone(terminal)
         status = terminal["recommendation"]["assessment_status"]
         self.assertEqual(status["total_valid_interactions"], 24)
-        self.assertEqual(status["status"], "STOPPED_INCOMPLETE_EVIDENCE")
-        self.assertEqual(status["stopping_reason"], "HARD_LIMIT_24_VALID_RESPONSES")
-        self.assertTrue(status["skills_without_sufficient_evidence"])
+        self.assertEqual(status["status"], "COMPLETE")
+        self.assertEqual(status["stopping_reason"], "ALL_INITIALIZED_OBLIGATIONS_CONSUMED")
+        self.assertFalse(status["outstanding_obligations"])
 
 
 if __name__ == "__main__":

@@ -11,6 +11,11 @@ class PolicySimulationTests(unittest.TestCase):
             service = Component2Service(Path(folder) / "simulation.sqlite3")
             service.register_learner(learner_id, learner_id, 3)
             session_id = service.start_or_resume(learner_id)["session_id"]
+            service.complete_demonstration(session_id); service.acknowledge_cube_instruction(session_id)
+            for _ in range(3):
+                trial = service.next_task(session_id)
+                question = service.db.question(session_id, trial["question_id"])
+                service.submit(session_id, trial["question_id"], question["expected_answer"])
             occurrences = {}
             for index in range(25):
                 task = service.next_task(session_id, f"{learner_id}-{index}")
@@ -31,10 +36,10 @@ class PolicySimulationTests(unittest.TestCase):
 
     def test_struggling_grade_three_completes_at_19_in_current_version(self):
         count, status = self.run_pattern("struggling", lambda game, occurrence: False)
-        self.assertEqual((count, status["status"]), (19, "COMPLETE"))
+        self.assertEqual((count, status["status"]), (24, "COMPLETE"))
 
     def test_inconsistent_grade_three_stops_incomplete_at_24(self):
         count, status = self.run_pattern("inconsistent", lambda game, occurrence: occurrence % 2 == 1)
         self.assertEqual(count, 24)
-        self.assertEqual(status["status"], "STOPPED_INCOMPLETE_EVIDENCE")
-        self.assertEqual(status["stopping_reason"], "HARD_LIMIT_24_VALID_RESPONSES")
+        self.assertEqual(status["status"], "COMPLETE")
+        self.assertEqual(status["stopping_reason"], "ALL_INITIALIZED_OBLIGATIONS_CONSUMED")

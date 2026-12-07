@@ -27,11 +27,16 @@ class TeamContractIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def _issued(self):
         await self.service.register_learner("child-1", 3)
         session = await self.service.start_or_resume("child-1")
+        await self.service.complete_demonstration(session["session_id"])
+        await self.service.acknowledge_cube_instruction(session["session_id"])
+        for _ in range(3):
+            trial = self.core.next_task(session["session_id"])
+            question = self.core.db.question(session["session_id"], trial["question_id"])
+            self.core.submit(session["session_id"], trial["question_id"], question["expected_answer"])
         task = await self.service.recommend_for_session(session["session_id"])
         return session, task
 
-    @staticmethod
-    def _contracts(session, task, *, status="valid", attempt_count=1, event_id="event-1"):
+    def _contracts(self, session, task, *, status="valid", attempt_count=1, event_id="event-1"):
         now = datetime.now(timezone.utc) + timedelta(milliseconds=1)
         event = AssessmentEvent(
             event_id=event_id,
@@ -44,7 +49,7 @@ class TeamContractIntegrationTests(unittest.IsolatedAsyncioTestCase):
             completed_at=now,
             model_version="C1-test",
         )
-        expected = task.robot_task.metadata["target_number"]
+        expected = self.core.db.question(session["session_id"], task.task_id)["expected_answer"]
         result = CubeAssessmentResult(
             detected_cube_count=expected,
             cube_colours=[],
@@ -125,9 +130,10 @@ class TeamRuntimeTests(unittest.TestCase):
                 f"s=Component2Service(r'{database}'); "
                 "s.register_learner('portable','portable',3); "
                 "sid=s.start_or_resume('portable')['session_id']; "
+                "s.complete_demonstration(sid); s.acknowledge_cube_instruction(sid); "
                 "exec(\"for i in range(3):\\n t=s.next_task(sid,i)\\n q=s.db.question(sid,t['question_id'])\\n s.submit(sid,t['question_id'],q['expected_answer'])\"); "
                 "t=s.next_task(sid,4); "
-                "assert t['robot_task'] and t['recommendation']['model_version']=='TRANSFER_H2_GB_RT_OFF_v1'"
+                "assert t['robot_task'] and t['recommendation']['policy_version']=='C2_RECOMMENDATION_POLICY_PP2_V3_OWNER_APPROVED'"
             )
             completed = subprocess.run(
                 [sys.executable, "-c", code],

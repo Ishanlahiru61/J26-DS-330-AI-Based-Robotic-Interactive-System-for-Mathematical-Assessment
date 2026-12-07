@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 from backend.app.shared.contracts import (
     AssessmentEvent,
     CubeAssessmentResult,
@@ -70,6 +72,18 @@ class TeamContractAdapter:
             "attempt_count": result.attempt_count,
             "response_time_ms": result.response_time_ms,
         }
+        active = core.db.active_question(event.session_id)
+        recommendation_payload = json.loads(active.get("recommendation_payload") or "{}") if active else {}
+        if recommendation_payload.get("is_trial"):
+            status = result.validation_status.strip().lower()
+            outcome = "COMPLETED" if status == "valid" else status.upper()
+            return core.db.record_trial(
+                event.session_id,
+                event.task_id,
+                outcome,
+                event.event_id,
+                (event.completed_at or event.started_at).isoformat(),
+            )
         existing = core.db.interaction_payload(event.event_id)
         if existing:
             if (

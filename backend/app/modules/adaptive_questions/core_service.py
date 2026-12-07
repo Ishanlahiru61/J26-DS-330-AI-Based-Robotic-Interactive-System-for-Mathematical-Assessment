@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import uuid
 from collections import Counter
 from datetime import datetime, timezone
@@ -13,23 +14,66 @@ from .recommendation.recommender import RecommendationEngine
 from .recommendation.coverage import (GAME_ORDER, GAME_TO_AREA, GAME_TO_SKILL, AREA_IDS,
                        choose_adaptive_focus, evidence_requirements)
 from .domain.curriculum import grade_support, curriculum_details
-from .prediction.local_state_model import load_adaptive_settings
+from .prediction.local_state_model import estimate_skill_success, load_adaptive_settings
 from .prediction.predictor import PredictorRouter
 from .infrastructure.errors import IntegrationError
-from .infrastructure.event_store import validate_event
+from .infrastructure.event_store import parse_timestamp, validate_event
 from .infrastructure.database import Database, now_iso
 from .infrastructure.paths import CATALOG_PATH, DEFAULT_DB_PATH
 from .domain.questions import QuestionFactory
+from .recommendation.v3_engine import V3Planner
 
 
 class Component2Service:
-    def __init__(self, db_path: str | Path = DEFAULT_DB_PATH):
-        self.db = Database(db_path)
+    def __init__(self, db_path: str | Path = DEFAULT_DB_PATH, *, approach: str = "HYBRID",
+                 policy_overrides: dict | None = None, prediction_provider=None,
+                 simulation_fast: bool = False):
+        self.db = Database(db_path, fast_mode=simulation_fast)
         self.engine = RecommendationEngine(CATALOG_PATH)
         self.predictor = PredictorRouter()
         with CATALOG_PATH.open(encoding="utf-8-sig", newline="") as handle:
             self.catalog = list(csv.DictReader(handle))
         self.lookup = {row["activity_id"]: row for row in self.catalog}
+        self.v3 = V3Planner(
+            self.db, self.catalog, approach=approach, overrides=policy_overrides,
+            prediction_provider=prediction_provider or self._v3_predictions,
+        )
+
+    def _v3_predictions(self, session_id: str, games: list[str]) -> dict[str, dict]:
+        session = self.db.session(session_id)
+        learner = self.db.learner(session["learner_id"])
+        states = {}
+        trained = {}
+        for game in dict.fromkeys(games):
+            state = self._state(learner["learner_id"], learner["grade"], GAME_TO_SKILL[game], session_id)
+            states[game] = state
+            prediction = self.predictor.trained.predict(state, GAME_TO_SKILL[game])
+            probability = prediction.get("success_probability")
+            valid = bool(prediction.get("valid") and isinstance(probability, (int, float))
+                         and math.isfinite(float(probability)) and 0 <= float(probability) <= 1)
+            trained[game] = {
+                "probability": float(probability) if valid else None,
+                "source": "TRAINED_ML" if valid else "ABSTAIN",
+                "abstention_reason": prediction.get("abstention_reason") or prediction.get("primary_abstention_reason"),
+                "model_version": prediction.get("model_version"),
+            }
+        if trained and all(item["probability"] is not None for item in trained.values()):
+            return trained
+
+        settings = load_adaptive_settings()
+        beta = {}
+        for game, state in states.items():
+            estimate = estimate_skill_success(state, GAME_TO_SKILL[game], settings)
+            probability = estimate.get("success_probability")
+            valid = isinstance(probability, (int, float)) and math.isfinite(float(probability)) and 0 <= float(probability) <= 1
+            beta[game] = {
+                "probability": float(probability) if valid else None,
+                "source": "BETA_BERNOULLI_FALLBACK" if valid else "ABSTAIN",
+                "abstention_reason": estimate.get("abstention_reason") or "BETA_GROUP_INCOMPLETE",
+                "primary_group_abstention": {g: p["abstention_reason"] for g, p in trained.items()},
+                "model_version": estimate.get("model_version"),
+            }
+        return beta
 
     def seed_demo_learners(self) -> None:
         self.db.seed_synthetic()
@@ -41,8 +85,14 @@ class Component2Service:
     def learners(self) -> list[dict]:
         return self.db.learners()
 
-    def start_or_resume(self, learner_id: str) -> dict:
-        return self.db.create_or_resume_session(learner_id)
+    def start_or_resume(self, learner_id: str, *, repeat_familiarization: bool = False) -> dict:
+        return self.db.create_or_resume_session(learner_id, repeat_familiarization=repeat_familiarization)
+
+    def complete_demonstration(self, session_id: str) -> dict:
+        return self.db.complete_demonstration(session_id)
+
+    def acknowledge_cube_instruction(self, session_id: str) -> dict:
+        return self.db.acknowledge_cube_instruction(session_id)
 
     def pause(self, session_id: str) -> None:
         self.db.set_session_status(session_id, "PAUSED")
@@ -51,6 +101,14 @@ class Component2Service:
         self.db.set_session_status(session_id, "ENDED")
 
     def assessment_status(self, learner_id: str, session_id: str | None = None) -> dict:
+        if session_id is not None:
+            return self.v3.status(self.db.learner(learner_id), session_id)
+        latest = self.db.latest_session(learner_id)
+        if latest is not None:
+            return self.v3.status(self.db.learner(learner_id), latest["session_id"])
+        # Formally deprecated V2 aggregate logic remains below only for source
+        # archaeology during the isolated transfer review. All public runtime
+        # status entry points return above using V3 semantics.
         learner = self.db.learner(learner_id)
         grade = learner["grade"]
         settings = load_adaptive_settings()
@@ -120,6 +178,19 @@ class Component2Service:
                                "decision_type": "COMPLETE" if status["status"] == "COMPLETE" else "STOP",
                                "pathway": "ASSESSMENT_COMPLETE", "fallback_reason": reason}}}
 
+    def _familiarization_transition(self, learner: dict, session_id: str, status: dict, reason: str) -> dict:
+        instruction = self.v3.config["one_time_instruction"] if reason == "CUBE_INSTRUCTION_REQUIRED" else None
+        return {"question_id": None, "robot_task": None, "recommendation": {
+            "learner_id": learner["learner_id"], "session_id": session_id,
+            "recommended_activity_id": None, "recommendation_mode": "FAMILIARIZATION",
+            "decision_type": "FAMILIARIZATION", "reason_code": reason,
+            "grade": learner["grade"], "game_type": None, "area": None,
+            "area_id": None, "project_skill": None, "tier": None,
+            "history_count": len(self.db.history(learner["learner_id"])),
+            "predicted_probability": None, "model_version": None,
+            "one_time_instruction": instruction, "assessment_status": status,
+            "decision_trace": {"pathway": "R00_FAMILIARIZATION", "required_action": reason}}}
+
     def _state(self, learner_id: str, grade: int, current_skill: str, session_id: str | None = None):
         # Prediction is history-aware across the learner record. Assessment
         # completion counters remain session-scoped in assessment_status.
@@ -165,6 +236,41 @@ class Component2Service:
         if status["status"] != "IN_PROGRESS":
             self.db.set_session_status(session_id, "ENDED")
             return self._terminal_task(learner, session_id, status, status["status"])
+        state = self.db.v3_state(session_id)
+        if not state["demonstration_completed"]:
+            return self._familiarization_transition(learner, session_id, status, "DEMONSTRATION_REQUIRED")
+        if not state["instruction_acknowledged"]:
+            return self._familiarization_transition(learner, session_id, status, "CUBE_INSTRUCTION_REQUIRED")
+        trial = self.v3.trial(learner, session_id)
+        if trial is not None:
+            spec, recommendation = trial
+            question = spec.to_question()
+            return self.db.save_task(
+                session_id,
+                recommendation,
+                question,
+                robot_task_overrides={
+                    "one_time_assessment_instruction": recommendation.get("one_time_instruction"),
+                    "phase": "TRIAL",
+                },
+            )
+        spec, recommendation = self.v3.choose(learner, session_id)
+        if spec is None:
+            updated = self.assessment_status(learner["learner_id"], session_id)
+            if updated["status"] == "IN_PROGRESS":
+                updated["status"] = "STOPPED_INCOMPLETE_EVIDENCE"
+                updated["stopping_reason"] = recommendation["reason"]
+                self.db.update_v3_state(
+                    session_id,
+                    supervisor_stop_reason=f"INCOMPLETE:{recommendation['reason']}",
+                    set_stop=True,
+                )
+            self.db.set_session_status(session_id, "ENDED")
+            return self._terminal_task(learner, session_id, updated, updated["stopping_reason"])
+        return self.db.save_task(session_id, recommendation, spec.to_question())
+
+        # Retained V2 implementation below is unreachable and serves only as a
+        # migration reference inside the isolated Demo-Repo.
         base = self._state(learner["learner_id"], learner["grade"], "Counting / subitizing", session_id)
         eligible, filtered = generate_candidates(self.engine.catalog, base)
         eligible_games = {c["game_type"] for c in eligible}
@@ -210,6 +316,12 @@ class Component2Service:
         return self.db.save_task(session_id, recommendation, question)
 
     def submit(self, session_id: str, question_id: str, selected_cube_count: int, event_id: str | None = None, response_ms: int | None = None) -> dict:
+        question = self.db.question(session_id, question_id)
+        if question:
+            with self.db.connect() as db:
+                row = db.execute("SELECT payload_json FROM recommendations WHERE recommendation_id=?", (question["recommendation_id"],)).fetchone()
+            if row and json.loads(row[0]).get("is_trial"):
+                return self.db.record_trial(session_id, question_id, "COMPLETED", event_id)
         return self.db.record_answer(session_id, question_id, selected_cube_count, event_id, response_ms)
 
     def ingest_c1(self, payload: dict) -> dict:
@@ -222,6 +334,24 @@ class Component2Service:
         if type(payload['correct']) is not int or payload['correct'] not in (0, 1):
             raise IntegrationError('INVALID_CORRECTNESS', 'correct must be integer 0 or 1')
         event = validate_event(payload, set(self.lookup))
+        question = self.db.question(event['session_id'], event['question_id'])
+        if question:
+            with self.db.connect() as db:
+                row = db.execute("SELECT payload_json FROM recommendations WHERE recommendation_id=?", (question["recommendation_id"],)).fetchone()
+            if row and json.loads(row[0]).get("is_trial"):
+                session = self.db.session(event['session_id'])
+                if session['status'] != 'ACTIVE':
+                    raise IntegrationError('INVALID_SESSION', 'session is not active')
+                if event['learner_id'] != session['learner_id'] or event['activity_id'] != question['activity_id']:
+                    raise IntegrationError('C1_CONTEXT_MISMATCH', 'learner and activity must match the issued trial')
+                if event.get('response_ms') is not None and (type(event['response_ms']) is not int or event['response_ms'] < 0):
+                    raise IntegrationError('INVALID_RESPONSE_TIME', 'optional response_ms must be a nonnegative integer')
+                instant = parse_timestamp(event['timestamp'])
+                if instant > datetime.now(timezone.utc):
+                    raise IntegrationError('FUTURE_EVENT', 'response timestamp cannot be in the future')
+                if instant < parse_timestamp(question['created_at']):
+                    raise IntegrationError('PRE_QUESTION_EVENT', 'response predates trial presentation')
+                return self.db.record_trial(event['session_id'], event['question_id'], 'COMPLETED', event['event_id'], event['timestamp'])
         return self.db.record_answer(event['session_id'], event['question_id'], None,
             event['event_id'], event.get('response_ms'), event['timestamp'],
             validated_correctness=event['correct'],
@@ -292,9 +422,13 @@ class Component2Service:
                 'area_index': stats['accuracy_percent'], **stats,
             })
         with self.db.connect() as db:
-            quality = {r['validation_status']: r['n'] for r in db.execute(
-                'SELECT validation_status,COUNT(*) AS n FROM interactions WHERE learner_id=? GROUP BY validation_status',
-                (learner_id,))}
+            quality_query = 'SELECT validation_status,COUNT(*) AS n FROM interactions WHERE learner_id=?'
+            quality_params = [learner_id]
+            if session_id is not None:
+                quality_query += ' AND session_id=?'
+                quality_params.append(session_id)
+            quality_query += ' GROUP BY validation_status'
+            quality = {r['validation_status']: r['n'] for r in db.execute(quality_query, quality_params)}
         return {
             'learner': learner, 'grade': grade, 'generated_at': now_iso(),
             'skills': skills, 'areas': areas,
@@ -307,6 +441,7 @@ class Component2Service:
             'area_mapping_version': 'C2_OPERATIONAL_AREAS_v2',
             'assessment': self.assessment_status(learner_id, session_id),
             'response_evidence': self.db.evidence_events(learner_id, session_id),
+            'operational_response_metadata': self.db.operational_events(learner_id, session_id),
             'recommendation_history': self.db.recommendation_history(learner_id, session_id),
             'profile_policy': '100 * correct / valid first-attempt count; area accuracy pooled by attempts; unassessed is null; counts are not clinical confidence',
         }
@@ -323,4 +458,10 @@ class Component2Service:
         return payload
 
     def record_non_scoring(self, session_id: str, question_id: str, status: str) -> dict:
+        question = self.db.question(session_id, question_id)
+        if question:
+            with self.db.connect() as db:
+                row = db.execute("SELECT payload_json FROM recommendations WHERE recommendation_id=?", (question["recommendation_id"],)).fetchone()
+            if row and json.loads(row[0]).get("is_trial"):
+                return self.db.record_trial(session_id, question_id, status)
         return self.db.record_non_scoring(session_id, question_id, status)

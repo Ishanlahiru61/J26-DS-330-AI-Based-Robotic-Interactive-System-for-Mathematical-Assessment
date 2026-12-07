@@ -18,16 +18,25 @@ def now_iso() -> str:
 
 
 class Database:
-    def __init__(self, path: str | Path = DEFAULT_DB_PATH):
+    def __init__(self, path: str | Path = DEFAULT_DB_PATH, *, fast_mode: bool = False):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.fast_mode = fast_mode
+        self._persistent = None
+        if fast_mode:
+            self._persistent = sqlite3.connect(self.path)
+            self._persistent.row_factory = sqlite3.Row
+            self._persistent.execute("PRAGMA foreign_keys=ON")
+            self._persistent.execute("PRAGMA journal_mode=MEMORY")
+            self._persistent.execute("PRAGMA synchronous=OFF")
         self.initialize()
 
     @contextmanager
     def connect(self):
-        connection = sqlite3.connect(self.path)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA foreign_keys=ON")
+        connection = self._persistent or sqlite3.connect(self.path)
+        if self._persistent is None:
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA foreign_keys=ON")
         try:
             yield connection
             connection.commit()
@@ -35,11 +44,34 @@ class Database:
             connection.rollback()
             raise
         finally:
-            connection.close()
+            if self._persistent is None:
+                connection.close()
 
     def initialize(self) -> None:
         with self.connect() as db:
-            db.executescript(MIGRATION_PATH.read_text(encoding="utf-8"))
+            migration_dir = MIGRATION_PATH.parent
+            for migration in sorted(migration_dir.glob("[0-9][0-9][0-9]_*.sql")):
+                db.executescript(migration.read_text(encoding="utf-8"))
+            # The pre-stabilization Demo schema already contained the V3 table
+            # before migration 002 existed. Add only missing forward columns so
+            # that disposable copies of that schema upgrade safely as well.
+            columns = {row[1] for row in db.execute("PRAGMA table_info(v3_session_state)")}
+            additions = {
+                "repeat_familiarization": "INTEGER NOT NULL DEFAULT 0 CHECK(repeat_familiarization IN (0,1))",
+                "demonstration_completed": "INTEGER NOT NULL DEFAULT 0 CHECK(demonstration_completed IN (0,1))",
+                "instruction_acknowledged": "INTEGER NOT NULL DEFAULT 0 CHECK(instruction_acknowledged IN (0,1))",
+            }
+            for name, declaration in additions.items():
+                if name not in columns:
+                    db.execute(f"ALTER TABLE v3_session_state ADD COLUMN {name} {declaration}")
+            stamp = now_iso()
+            db.execute(
+                """INSERT OR IGNORE INTO learner_familiarization(
+                       learner_id,demonstration_completed,instruction_acknowledged,
+                       trials_completed,familiarized_at,updated_at)
+                   SELECT learner_id,0,0,0,NULL,? FROM learners""",
+                (stamp,),
+            )
 
     def upsert_learner(self, learner_id: str, display_name: str, grade: int, synthetic: bool = False) -> None:
         if not isinstance(learner_id, str) or not learner_id.strip() or type(grade) is not int or not 1 <= grade <= 5:
@@ -49,6 +81,10 @@ class Database:
             if previous and previous['grade'] != grade and db.execute("SELECT 1 FROM sessions WHERE learner_id=? AND status IN ('ACTIVE','PAUSED')", (learner_id,)).fetchone():
                 raise IntegrationError('ACTIVE_SESSION_GRADE_CHANGE', 'End the current session before changing grade')
             db.execute("INSERT INTO learners VALUES(?,?,?,?,?) ON CONFLICT(learner_id) DO UPDATE SET display_name=excluded.display_name,grade=excluded.grade", (learner_id, display_name, grade, int(synthetic), now_iso()))
+            db.execute(
+                "INSERT OR IGNORE INTO learner_familiarization VALUES(?,?,?,?,?,?)",
+                (learner_id, 0, 0, 0, None, now_iso()),
+            )
             for game in GAME_ORDER:
                 db.execute("INSERT OR IGNORE INTO skill_profiles VALUES(?,?,?,?,?,?,?,?)", (learner_id, game, GAME_TO_AREA[game], 0, 0, None, None, now_iso()))
 
@@ -62,7 +98,7 @@ class Database:
         if not row: raise IntegrationError("MISSING_LEARNER_ID", "learner does not exist")
         return dict(row)
 
-    def create_or_resume_session(self, learner_id: str) -> dict:
+    def create_or_resume_session(self, learner_id: str, *, repeat_familiarization: bool = False) -> dict:
         self.learner(learner_id)
         with self.connect() as db:
             row = db.execute("SELECT * FROM sessions WHERE learner_id=? AND status IN ('ACTIVE','PAUSED') ORDER BY started_at DESC LIMIT 1", (learner_id,)).fetchone()
@@ -72,7 +108,136 @@ class Database:
                 return {**dict(row), "status": "ACTIVE", "resumed": True}
             sid = str(uuid.uuid4())
             db.execute("INSERT INTO sessions VALUES(?,?,?,?,?,NULL)", (sid, learner_id, "ACTIVE", stamp, stamp))
-            return {"session_id": sid, "learner_id": learner_id, "status": "ACTIVE", "started_at": stamp, "resumed": False}
+            familiar = db.execute("SELECT * FROM learner_familiarization WHERE learner_id=?", (learner_id,)).fetchone()
+            completed = bool(familiar and familiar["familiarized_at"])
+            trial_index = 0 if repeat_familiarization else int(familiar["trials_completed"] if familiar else 0)
+            demonstration = 0 if repeat_familiarization else int(familiar["demonstration_completed"] if familiar else 0)
+            instruction = 0 if repeat_familiarization else int(familiar["instruction_acknowledged"] if familiar else 0)
+            if completed and not repeat_familiarization:
+                trial_index, demonstration, instruction = 3, 1, 1
+            db.execute(
+                """INSERT INTO v3_session_state(
+                       session_id,trial_index,stage3_initialized,obligations_json,
+                       supervisor_stop_reason,repeat_familiarization,
+                       demonstration_completed,instruction_acknowledged,created_at,updated_at)
+                   VALUES(?,?,0,'[]',NULL,?,?,?,?,?)""",
+                (sid, trial_index, int(repeat_familiarization), demonstration, instruction, stamp, stamp),
+            )
+            return {"session_id": sid, "learner_id": learner_id, "status": "ACTIVE", "started_at": stamp,
+                    "resumed": False, "repeat_familiarization": bool(repeat_familiarization)}
+
+    def v3_state(self, session_id: str) -> dict:
+        stamp = now_iso()
+        with self.connect() as db:
+            session = db.execute("SELECT learner_id FROM sessions WHERE session_id=?", (session_id,)).fetchone()
+            if not session:
+                raise IntegrationError("MISSING_SESSION", "session does not exist")
+            familiar = db.execute("SELECT * FROM learner_familiarization WHERE learner_id=?", (session["learner_id"],)).fetchone()
+            trial_index = 3 if familiar and familiar["familiarized_at"] else int(familiar["trials_completed"] if familiar else 0)
+            demo = int(familiar["demonstration_completed"] if familiar else 0)
+            instruction = int(familiar["instruction_acknowledged"] if familiar else 0)
+            db.execute(
+                """INSERT OR IGNORE INTO v3_session_state(
+                       session_id,trial_index,stage3_initialized,obligations_json,
+                       supervisor_stop_reason,repeat_familiarization,
+                       demonstration_completed,instruction_acknowledged,created_at,updated_at)
+                   VALUES(?,?,0,'[]',NULL,0,?,?,?,?)""",
+                (session_id, trial_index, demo, instruction, stamp, stamp),
+            )
+            row = db.execute("SELECT * FROM v3_session_state WHERE session_id=?", (session_id,)).fetchone()
+        value = dict(row)
+        value["obligations"] = json.loads(value.pop("obligations_json"))
+        return value
+
+    def complete_demonstration(self, session_id: str) -> dict:
+        stamp = now_iso()
+        session = self.session(session_id)
+        if session["status"] != "ACTIVE":
+            raise IntegrationError("INVALID_SESSION", "session is not active")
+        with self.connect() as db:
+            db.execute("UPDATE v3_session_state SET demonstration_completed=1,updated_at=? WHERE session_id=?", (stamp, session_id))
+            db.execute("UPDATE learner_familiarization SET demonstration_completed=1,updated_at=? WHERE learner_id=?", (stamp, session["learner_id"]))
+        return {"demonstration_completed": True, "instruction_required": True}
+
+    def acknowledge_cube_instruction(self, session_id: str) -> dict:
+        stamp = now_iso()
+        session = self.session(session_id)
+        state = self.v3_state(session_id)
+        if session["status"] != "ACTIVE" or not state["demonstration_completed"]:
+            raise IntegrationError("FAMILIARIZATION_ORDER", "complete the demonstration before acknowledging the instruction")
+        with self.connect() as db:
+            db.execute("UPDATE v3_session_state SET instruction_acknowledged=1,updated_at=? WHERE session_id=?", (stamp, session_id))
+            db.execute("UPDATE learner_familiarization SET instruction_acknowledged=1,updated_at=? WHERE learner_id=?", (stamp, session["learner_id"]))
+        return {"instruction_acknowledged": True, "instruction": "For every question, show your answer using coloured cubes."}
+
+    def update_v3_state(self, session_id: str, *, trial_index: int | None = None,
+                        stage3_initialized: bool | None = None,
+                        obligations: list[dict] | None = None,
+                        supervisor_stop_reason: str | None = None,
+                        set_stop: bool = False) -> None:
+        current = self.v3_state(session_id)
+        values = (
+            current["trial_index"] if trial_index is None else trial_index,
+            current["stage3_initialized"] if stage3_initialized is None else int(stage3_initialized),
+            json.dumps(current["obligations"] if obligations is None else obligations, sort_keys=True),
+            supervisor_stop_reason if set_stop else current["supervisor_stop_reason"],
+            now_iso(), session_id,
+        )
+        with self.connect() as db:
+            db.execute("UPDATE v3_session_state SET trial_index=?,stage3_initialized=?,obligations_json=?,supervisor_stop_reason=?,updated_at=? WHERE session_id=?", values)
+
+    def v3_issuances(self, session_id: str, *, scored_only: bool = False) -> list[dict]:
+        query = """SELECT q.*,r.mode,r.reason_code,r.payload_json AS recommendation_payload,
+                          i.correct,i.validation_status,i.timestamp AS outcome_timestamp
+                   FROM question_instances q JOIN recommendations r USING(recommendation_id)
+                   LEFT JOIN interactions i USING(question_id) WHERE q.session_id=?"""
+        if scored_only:
+            query += " AND r.mode!='TRIAL'"
+        query += " ORDER BY q.created_at,q.question_id"
+        with self.connect() as db:
+            return [dict(r) for r in db.execute(query, (session_id,))]
+
+    def v3_used_identity_keys(self, session_id: str) -> set[str]:
+        result = set()
+        for row in self.v3_issuances(session_id):
+            payload = json.loads(row["recommendation_payload"])
+            key = payload.get("canonical_identity_key")
+            if key:
+                result.add(key)
+        return result
+
+    def record_trial(self, session_id: str, question_id: str, outcome_status: str = "COMPLETED",
+                     event_id: str | None = None, timestamp: str | None = None) -> dict:
+        """Finish a trial without inserting mathematical evidence into interactions."""
+        stamp, eid = timestamp or now_iso(), event_id or str(uuid.uuid4())
+        with self.connect() as db:
+            existing = db.execute("SELECT * FROM v3_trial_outcomes WHERE trial_event_id=?", (eid,)).fetchone()
+            if existing:
+                if existing["session_id"] == session_id and existing["question_id"] == question_id and existing["outcome_status"] == outcome_status:
+                    return {"status":"duplicate_ignored","trial_number":existing["trial_number"],"counted":False,"correct":None,"event_id":eid}
+                raise IntegrationError("DUPLICATE_EVENT", "trial event_id already exists with a different payload")
+            q = db.execute("""SELECT q.*,r.payload_json FROM question_instances q
+                              JOIN recommendations r USING(recommendation_id)
+                              WHERE q.session_id=? AND q.question_id=?""", (session_id, question_id)).fetchone()
+            if not q or q["status"] != "ACTIVE":
+                raise IntegrationError("INVALID_TRIAL", "trial question is not active")
+            payload = json.loads(q["payload_json"])
+            if not payload.get("is_trial"):
+                raise IntegrationError("NOT_A_TRIAL", "question is scored")
+            number = int(payload["trial_number"])
+            db.execute("INSERT INTO v3_trial_outcomes VALUES(?,?,?,?,?,?)", (eid, session_id, question_id, number, outcome_status, stamp))
+            db.execute("UPDATE question_instances SET status='ANSWERED',answered_at=? WHERE question_id=?", (stamp, question_id))
+            if outcome_status == "COMPLETED":
+                db.execute("UPDATE v3_session_state SET trial_index=MAX(trial_index,?),updated_at=? WHERE session_id=?", (number, stamp, session_id))
+                learner_id = db.execute("SELECT learner_id FROM sessions WHERE session_id=?", (session_id,)).fetchone()[0]
+                db.execute(
+                    """UPDATE learner_familiarization
+                       SET trials_completed=MAX(trials_completed,?),
+                           familiarized_at=CASE WHEN ?>=3 THEN ? ELSE familiarized_at END,
+                           updated_at=? WHERE learner_id=?""",
+                    (number, number, stamp, stamp, learner_id),
+                )
+        return {"status":"trial_recorded","trial_number":number,"counted":False,"correct":None,"event_id":eid}
 
     def session(self, session_id: str) -> dict:
         with self.connect() as db:
@@ -80,12 +245,24 @@ class Database:
         if not row: raise IntegrationError("MISSING_SESSION", "session does not exist")
         return dict(row)
 
+    def latest_session(self, learner_id: str) -> dict | None:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT * FROM sessions WHERE learner_id=? ORDER BY started_at DESC,session_id DESC LIMIT 1",
+                (learner_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
     def set_session_status(self, session_id: str, status: str) -> None:
         if status not in {"ACTIVE", "PAUSED", "ENDED"}: raise ValueError(status)
         if status == 'ENDED':
             active = self.active_question(session_id)
             if active:
-                self.record_non_scoring(session_id, active['question_id'], 'UNANSWERED')
+                payload = json.loads(active.get('recommendation_payload') or '{}')
+                if payload.get('is_trial'):
+                    self.record_trial(session_id, active['question_id'], 'UNANSWERED')
+                else:
+                    self.record_non_scoring(session_id, active['question_id'], 'UNANSWERED')
         stamp = now_iso()
         with self.connect() as db:
             db.execute("UPDATE sessions SET status=?,updated_at=?,ended_at=CASE WHEN ?='ENDED' THEN ? ELSE ended_at END WHERE session_id=?", (status, stamp, status, stamp, session_id))
@@ -160,7 +337,8 @@ class Database:
 
         query = """SELECT i.*,q.game_type,q.tier,q.expected_answer
                    FROM interactions i JOIN question_instances q USING(question_id)
-                   WHERE i.learner_id=?"""
+                   WHERE i.learner_id=? AND i.validation_status='VALID'
+                     AND i.attempt_count=1 AND i.correct IN (0,1)"""
         params: list[str] = [learner_id]
         if session_id is not None:
             query += " AND i.session_id=?"
@@ -173,6 +351,7 @@ class Database:
             payload = json.loads(row["payload_json"])
             cube = (payload.get("c1_context") or {}).get("cube_result") or {}
             result.append({
+                "evidence_type": "VALID_FIRST_ATTEMPT_MATHEMATICAL_OBSERVATION",
                 "event_id": row["event_id"],
                 "session_id": row["session_id"],
                 "task_id": row["question_id"],
@@ -190,6 +369,30 @@ class Database:
                 "timestamp": row["timestamp"],
             })
         return result
+
+    def operational_events(self, learner_id: str, session_id: str | None = None) -> list[dict]:
+        """Return non-mathematical response metadata, never scored as evidence."""
+        query = """SELECT i.event_id,i.session_id,i.question_id,i.activity_id,
+                          i.attempt_count,i.response_ms,i.validation_status,i.timestamp
+                   FROM interactions i
+                   WHERE i.learner_id=? AND NOT (
+                     i.validation_status='VALID' AND i.attempt_count=1 AND i.correct IN (0,1)
+                   )"""
+        params: list[str] = [learner_id]
+        if session_id is not None:
+            query += " AND i.session_id=?"
+            params.append(session_id)
+        query += " ORDER BY i.timestamp,i.event_id"
+        with self.connect() as db:
+            rows = db.execute(query, params).fetchall()
+        return [{
+            "event_id": row["event_id"], "session_id": row["session_id"],
+            "task_id": row["question_id"], "activity_id": row["activity_id"],
+            "attempt_count": row["attempt_count"], "response_time_ms": row["response_ms"],
+            "validation_status": row["validation_status"], "timestamp": row["timestamp"],
+            "evidence_type": "NON_MATHEMATICAL_OPERATIONAL_METADATA",
+            "counts_as_mathematical_evidence": False,
+        } for row in rows]
 
     def active_question(self, session_id: str) -> dict | None:
         with self.connect() as db:
@@ -212,12 +415,16 @@ class Database:
             ).fetchone()
         return json.loads(row[0]) if row else None
 
-    def save_task(self, session_id: str, recommendation: dict, question, timestamp: str | None = None) -> dict:
+    def save_task(self, session_id: str, recommendation: dict, question, timestamp: str | None = None,
+                  robot_task_overrides: dict | None = None) -> dict:
         rid, stamp = str(uuid.uuid4()), timestamp or now_iso()
+        robot_task = question.public_robot_task()
+        if robot_task_overrides:
+            robot_task.update(robot_task_overrides)
         with self.connect() as db:
             db.execute("INSERT INTO recommendations VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", (rid, session_id, recommendation["learner_id"], recommendation["recommended_activity_id"], recommendation["game_type"], recommendation["area"], recommendation["tier"], recommendation["recommendation_mode"], recommendation["reason_code"], recommendation.get("fallback_level"), recommendation["policy_version"], stamp, json.dumps(recommendation, sort_keys=True)))
-            db.execute("INSERT INTO question_instances VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", (question.question_id, rid, session_id, recommendation["recommended_activity_id"], question.game_type, question.tier, question.prompt, json.dumps(question.public_robot_task(), sort_keys=True), question.expected_answer, "ACTIVE", stamp, None))
-        return {"recommendation_id": rid, "question_id": question.question_id, "robot_task": question.public_robot_task(), "recommendation": recommendation}
+            db.execute("INSERT INTO question_instances VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", (question.question_id, rid, session_id, recommendation["recommended_activity_id"], question.game_type, question.tier, question.prompt, json.dumps(robot_task, sort_keys=True), question.expected_answer, "ACTIVE", stamp, None))
+        return {"recommendation_id": rid, "question_id": question.question_id, "robot_task": robot_task, "recommendation": recommendation}
 
     def record_answer(self, session_id: str, question_id: str, answer: int | None, event_id: str | None = None, response_ms: int | None = None, timestamp: str | None = None, *, validated_correctness: int | None = None, c1_context: dict | None = None) -> dict:
         stamp, eid = timestamp or now_iso(), event_id or str(uuid.uuid4())

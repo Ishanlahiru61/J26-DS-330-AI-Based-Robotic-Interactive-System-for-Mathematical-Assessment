@@ -58,8 +58,18 @@ class StatefulAdaptiveQuestionService:
             grade,
         )
 
-    async def start_or_resume(self, pseudonymous_child_id: str) -> dict:
-        return await asyncio.to_thread(self.core.start_or_resume, pseudonymous_child_id)
+    async def start_or_resume(self, pseudonymous_child_id: str, *, repeat_familiarization: bool = False) -> dict:
+        return await asyncio.to_thread(
+            self.core.start_or_resume,
+            pseudonymous_child_id,
+            repeat_familiarization=repeat_familiarization,
+        )
+
+    async def complete_demonstration(self, session_id: str) -> dict:
+        return await asyncio.to_thread(self.core.complete_demonstration, session_id)
+
+    async def acknowledge_cube_instruction(self, session_id: str) -> dict:
+        return await asyncio.to_thread(self.core.acknowledge_cube_instruction, session_id)
 
     async def recommend_for_session(self, session_id: str) -> StatefulRecommendationResponse:
         task = await asyncio.to_thread(self.core.next_task, session_id)
